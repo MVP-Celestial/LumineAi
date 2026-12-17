@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/site-logo.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="description" content="Ask anything and get an answer with its sources." />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- loaded in the background: a normal stylesheet link keeps the page white until it arrives -->
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <title>Lumine</title>
+    <style>
+      #boot { position: fixed; inset: 0; z-index: 9999; overflow: hidden; background: #000; transition: opacity 0.55s ease-out; }
+      #boot canvas { position: absolute; image-rendering: pixelated; }
+      #boot-sky { inset: 0; width: 100%; height: 100%; }
+      /* where the question box, and so the home page's sun, will be */
+      #boot-stage { position: absolute; left: 50%; top: calc(50% + 4px); transition: scale 0.55s ease-in; animation: boot-in 0.5s 0.12s ease-out backwards; }
+      #boot-sun { left: -180px; top: -110px; width: 360px; height: 220px; }
+      #boot p { position: absolute; left: 0; top: 92px; width: 280px; margin: 0 0 0 -140px; text-align: center; font: 14px/1.5 Inter, system-ui, sans-serif; color: #ffffffa6; }
+      #boot.day p { color: #16202b; }
+      #boot.done { opacity: 0; pointer-events: none; }
+      #boot.done #boot-stage { scale: 2.2; }
+      @keyframes boot-in { from { opacity: 0; } }
+      @media (min-width: 640px) { #boot-stage { margin-left: 30px; } } /* half the sidebar */
+      @media (prefers-reduced-motion: reduce) { #boot-stage { transition: none; animation: none; } #boot.done #boot-stage { scale: none; } }
+    </style>
+  </head>
+  <body>
+    <!-- The loading screen. It is here, not in React, so it is up from the first paint
+         until the app is ready; src/features/shared/boot.js takes it away. -->
+    <div id="boot" role="status" aria-label="Loading Lumine">
+      <canvas id="boot-sky" hidden></canvas>
+      <div id="boot-stage"><canvas id="boot-sun"></canvas><p></p></div>
+    </div>
+    <script>
+      (function () {
+        var boot = document.getElementById('boot'), note = boot.querySelector('p')
+        // `localStorage` throws when the browser blocks site data
+        var saved = function (k) { try { return localStorage.getItem(k) } catch (e) { return null } }
+        var theme = saved('themeMode'), path = location.pathname
+        var signIn = /^\/(login|register|forgot-password|reset-password)$/.test(path) // always dark
+        var dark = signIn || theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+        var sky = !dark && path === '/'
+        var still = matchMedia('(prefers-reduced-motion: reduce)').matches
+
+        var rgb = function (h) { return [0, 2, 4].map(function (i) { return parseInt(h.substr(i, 2), 16) }) }
+        var bayer2 = function (x, y) { return [[0, 0.5], [0.75, 0.25]][y & 1][x & 1] }
+        var bayer = function (x, y) { return bayer2(x >> 2, y >> 2) / 16 + bayer2(x >> 1, y >> 1) / 4 + bayer2(x, y) }
+        var smooth = function (a, b, x) { x = Math.max(0, Math.min(1, (x - a) / (b - a))); return x * x * (3 - 2 * x) }
+
+        var rnd = [], seed = 7
+        for (var i = 0; i < 4096; i++) rnd.push((seed = (seed * 16807) % 2147483647) / 2147483647)
+        var at = function (x, y) { return rnd[(y & 63) * 64 + (x & 63)] }
+        var noise = function (x, y) {
+          var a = Math.floor(x), b = Math.floor(y), u = smooth(0, 1, x - a), v = smooth(0, 1, y - b)
+          return (at(a, b) * (1 - u) + at(a + 1, b) * u) * (1 - v) + (at(a, b + 1) * (1 - u) + at(a + 1, b + 1) * u) * v
+        }
+        var fbm = function (x, y) { return 0.53 * noise(x, y) + 0.3 * noise(x * 2.1 + 7, y * 2.1) + 0.17 * noise(x * 4.3, y * 4.3 + 5) }
+
+        // paints one pixel per dither cell; colour(x, y, threshold) returns [r, g, b] or nothing
+        var paint = function (canvas, w, h, colour) {
+          if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+          var ctx = canvas.getContext('2d'), img = ctx.createImageData(w, h)
+          for (var y = 0, k = 0; y < h; y++) for (var x = 0; x < w; x++, k += 4) {
+            var c = colour(x, y, bayer(x, y))
+            if (c) { img.data[k] = c[0]; img.data[k + 1] = c[1]; img.data[k + 2] = c[2]; img.data[k + 3] = 255 }
+          }
+          ctx.putImageData(img, 0, 0)
+          return canvas
+        }
+
+        // ---- background
+        var clouds = []
+        if (sky) {
+          // today's sky colours, saved by saveBootSky() in utils/daylight.js: 12 per 20 minutes
+          var now = new Date(), min = now.getHours() * 60 + now.getMinutes()
+          var all = saved('bootSky') || '', slot = all.substr(Math.floor(min / 20) * 72, 72)
+          if (!/^[0-9a-f]{72}$/.test(slot)) {
+            slot = min > 420 && min < 990
+              ? '3a80dd4a8de462a3ee7ab2f193c3f6c2defb93c3f6b4d6fad3e7fceaf4feffffffffffff'
+              : '2b2a6e4b3d957852b0b566acee8789ffc79c1f1c502f2a68473a846b4b9ba661a2e98cab'
+          }
+          var pal = slot.match(/.{6}/g).map(rgb)
+          if (0.3 * pal[3][0] + 0.55 * pal[3][1] + 0.15 * pal[3][2] > 150) boot.className = 'day'
+          var W = Math.ceil(innerWidth / 3), H = Math.ceil(innerHeight / 3), rows = []
+          for (var r = 0; r < H; r++) { // the same camera as the sky shader
+            var sy = 1 - (2 * r) / H
+            rows.push(5 * (1 - smooth(-0.08, 0.5, (0.986 * sy + 0.355) / Math.sqrt(sy * sy + 4.41))))
+          }
+          var el = document.getElementById('boot-sky')
+          paint(el, W, H, function (x, y, th) { return pal[Math.min(5, Math.floor(rows[y] + th * 0.98))] })
+          el.hidden = false
+
+          // [width, height, seed] in cells
+          clouds = [[58, 24, 3], [44, 18, 21], [34, 13, 40]].map(function (s) {
+            return paint(document.createElement('canvas'), s[0], s[1], function (x, y, th) {
+              var u = (x / s[0]) * 2 - 1, v = y / s[1]
+              var top = 1 // the outline: round heaps side by side, the biggest near the middle
+              for (var i = 0; i < 5; i++) {
+                var big = [0.26, 0.4, 0.5, 0.36, 0.22][s[2] % 2 ? i : 4 - i], off = (u - (i - 2) * 0.34) / (big * 0.95)
+                if (Math.abs(off) < 1) top = Math.min(top, 0.82 - big * 1.35 * Math.sqrt(1 - off * off))
+              }
+              var d = (v - top) * 2.6 + (fbm(x / 7 + s[2], y / 6) - 0.5) * 1.3 - smooth(0.72, 1, v) * 1.6
+              if (top === 1 || d < th * 0.4) return
+              var lit = 1.05 - (v - top) * 1.15 + (fbm(x / 5 + s[2], y / 5 + 9) - 0.5) * 0.9
+              return pal[6 + Math.max(1, Math.min(5, Math.floor(lit * 5 + th * 0.98)))]
+            })
+          })
+        } else if (!dark) boot.style.background = '#FAF8F4' // the other pages' own colours
+        else if (path !== '/' && !signIn) boot.style.background = '#131314'
+        else {
+          var stars = document.getElementById('boot-sky')
+          paint(stars, Math.ceil(innerWidth / 2), Math.ceil(innerHeight / 2), function (x, y) {
+            var h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453, b = 60 + 130 * at(x * 7 + 3, y * 5 + 1)
+            if (h - Math.floor(h) > 0.9993) return [b, b, b * 1.1]
+          })
+          stars.hidden = false
+        }
+
+        // ---- the sun, with planets going round it or clouds going by
+        var HEAT = (sky ? ['ffffff', 'ffffff', 'fffdf2', 'fff6da', 'fffaea', 'ffffff'] : ['000000', '610f03', 'a8320a', 'ed540d', 'ffb347', 'fff2d6']).map(rgb)
+        var GLOW = ['', 'ffe0b0', 'ffc27a', 'ff9f45', 'ffb347'].map(rgb) // on paper light has to be paler, not darker
+        var PLANETS = [[62, 2.6, 3.4, '#f2cc8c', 0.6], [98, 4.2, 5.6, '#6badff', 2.9], [146, 7, 9.5, '#e6bf94', 4.6]] // orbit, radius, seconds, colour, start
+        var TILT = 0.36, R = 15, N = 72
+        var view = document.getElementById('boot-sun'), ctx = view.getContext('2d'), sun = document.createElement('canvas')
+        var dpr = Math.min(window.devicePixelRatio || 1, 2)
+        view.width = 360 * dpr; view.height = 220 * dpr
+
+        var drawSun = function (t) {
+          paint(sun, N, N, function (x, y, th) {
+            x += 0.5 - N / 2; y += 0.5 - N / 2
+            var d = Math.sqrt(x * x + y * y) / R, L
+            if (d < 1) {
+              var z = Math.sqrt(1 - d * d), k = 4.4 / (1.25 + z) / R
+              L = 0.44 + 0.4 * Math.sqrt(z) + (fbm(x * k + t * 0.22 + 20, y * k - t * 0.12 + 20) - 0.5) * (sky ? 0.2 : 1.1)
+              return HEAT[Math.max(2, Math.min(5, Math.floor(L * 5 + th)))]
+            }
+            if (d > 2.4) return
+            var ray = fbm((x / d / R) * 2 + t * 0.2 + 9, (y / d / R) * 2 - t * 0.14 + 9)
+            L = Math.exp((1 - d) * 3 * (1.5 - ray)) * (0.3 + 0.6 * ray) * smooth(2.4, 1.5, d)
+            var i = Math.floor(L * 5 + th)
+            if (sky) return L * 0.9 > th ? HEAT[0] : undefined
+            if (i > 0) return (dark ? HEAT : GLOW)[Math.min(4, i)]
+          })
+        }
+
+        var frame = function (t) {
+          ctx.setTransform(dpr, 0, 0, dpr, 180 * dpr, 110 * dpr)
+          ctx.clearRect(-180, -110, 360, 220)
+          ctx.imageSmoothingEnabled = false
+          drawSun(t)
+          var putSun = function () { ctx.drawImage(sun, -N, -N, N * 2, N * 2) }
+          if (sky) {
+            var put = function (i, y, speed, start) {
+              var c = clouds[i], x = 230 - ((t * speed + start) % 460)
+              ctx.globalAlpha = smooth(180, 110, Math.abs(x) + c.width * 0.6)
+              ctx.drawImage(c, Math.round(x - c.width), y, c.width * 2, c.height * 2)
+              ctx.globalAlpha = 1
+            }
+            put(2, -44, 15, 190); putSun(); put(1, -14, 24, 60); put(0, 6, 36, 250)
+            return
+          }
+          var planets = function (front) {
+            PLANETS.forEach(function (p) {
+              var a = p[4] - (t / p[2]) * 6.2832, y = Math.sin(a)
+              if (y > 0 !== front) return
+              var s = p[1] * (1 + 0.16 * y), px = Math.cos(a) * p[0], py = y * p[0] * TILT, h = Math.hypot(px, py)
+              var g = ctx.createRadialGradient(px - (px / h) * s * 0.7, py - (py / h) * s * 0.7, 0, px, py, s * 1.5) // lit from the sun
+              g.addColorStop(0, p[3]); g.addColorStop(0.5, p[3]); g.addColorStop(1, dark ? '#0a0a0c' : '#5b5148')
+              ctx.fillStyle = g; ctx.beginPath(); ctx.arc(px, py, s, 0, 7); ctx.fill()
+            })
+          }
+          var orbits = function (from) {
+            ctx.strokeStyle = dark ? '#ffffff2b' : '#5b514840'; ctx.lineWidth = 1
+            PLANETS.forEach(function (p) { ctx.beginPath(); ctx.ellipse(0, 0, p[0], p[0] * TILT, 0, from, from + Math.PI); ctx.stroke() })
+          }
+          orbits(Math.PI); planets(false); putSun(); orbits(0); planets(true)
+        }
+
+        var last = 0
+        var loop = function (now) {
+          if (!boot.isConnected) return
+          if (now - last > 30) { last = now; frame(now / 1000) }
+          requestAnimationFrame(loop)
+        }
+        frame(performance.now() / 1000)
+        if (!still) requestAnimationFrame(loop)
+        setTimeout(function () { note.textContent = 'Still connecting to the server…' }, 7000)
+      })()
+    </script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
